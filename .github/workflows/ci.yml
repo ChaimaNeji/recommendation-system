@@ -1,0 +1,110 @@
+# ── Étape 4 : GitHub Actions CI/CD ─────────────────────────────────────────
+name: CI/CD — Recommendation System
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ── Job 1 : Tests unitaires ──────────────────────────────────────────────
+  test:
+    name: 🧪 Tests & Qualité du code
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout du code
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Installation des dépendances
+        run: pip install -r requirements.txt
+
+      - name: Génération du dataset de test
+        run: python data/generate_data.py
+
+      - name: Lancement des tests pytest
+        run: pytest tests/ -v --tb=short
+
+  # ── Job 2 : Build Docker ─────────────────────────────────────────────────
+  docker-build:
+    name: 🐳 Build & Test Image Docker
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout du code
+        uses: actions/checkout@v4
+
+      - name: Génération du dataset
+        run: python data/generate_data.py
+
+      - name: Build de l'image Docker
+        run: docker build -t recommendation-system:${{ github.sha }} .
+
+      - name: Lancement du conteneur
+        run: |
+          docker run -d \
+            --name test-container \
+            -p 8000:8000 \
+            recommendation-system:${{ github.sha }}
+
+      - name: Attendre que l'API soit prête
+        run: |
+          for i in $(seq 1 15); do
+            if curl -sf http://localhost:8000/ > /dev/null; then
+              echo "✅ API disponible"
+              break
+            fi
+            echo "⏳ Attente... ($i/15)"
+            sleep 3
+          done
+
+      - name: Test de l'endpoint /
+        run: curl -sf http://localhost:8000/ | python3 -m json.tool
+
+      - name: Test de l'endpoint /algorithms
+        run: curl -sf http://localhost:8000/algorithms | python3 -m json.tool
+
+      - name: Test de l'endpoint /predict
+        run: |
+          curl -sf -X POST http://localhost:8000/predict \
+            -H "Content-Type: application/json" \
+            -d '{"user_id":"1","item_id":"10","algorithm":"CustomKNN","k":5}' \
+            | python3 -m json.tool
+
+      - name: Arrêt du conteneur
+        if: always()
+        run: docker stop test-container && docker rm test-container
+
+  # ── Job 3 : Push sur Docker Hub (optionnel, sur main uniquement) ─────────
+  docker-push:
+    name: 🚀 Push Docker Hub
+    runs-on: ubuntu-latest
+    needs: docker-build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout du code
+        uses: actions/checkout@v4
+
+      - name: Login Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & Push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/recommendation-system:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/recommendation-system:${{ github.sha }}
